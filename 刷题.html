@@ -104,6 +104,24 @@
     select{min-width:0;flex:1}
     .foot .hint{display:none}
   }
+  .sync-tools{display:flex;gap:8px;flex-wrap:wrap}
+  .dialog-backdrop{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;
+      padding:18px;background:rgba(48,42,36,.42)}
+  .dialog-backdrop[hidden]{display:none}
+  .dialog{width:min(100%,430px);max-height:calc(100vh - 36px);overflow:auto;background:var(--card);
+      border:1px solid var(--line);border-radius:14px;padding:20px;box-shadow:0 20px 60px -20px rgba(48,42,36,.45)}
+  .dialog-head{display:flex;align-items:center;gap:12px;margin-bottom:14px}
+  .dialog-head h2{margin:0;font-size:18px}
+  .dialog-close{margin-left:auto;width:34px;height:34px;padding:0;border-radius:50%;font-size:22px;line-height:1}
+  .qrbox{min-height:260px;display:flex;align-items:center;justify-content:center;padding:10px;
+      background:#fff;border:1px solid var(--line);border-radius:10px;text-align:center}
+  .qrbox img,.qrbox canvas{display:block;max-width:100%;height:auto}
+  .qr-error{padding:30px 18px;color:var(--bad);line-height:1.8}
+  .share-meta{margin-top:12px;color:var(--tx2);font-size:13px;word-break:break-word}
+  .share-hint{margin:12px 0 0;color:var(--tx2);font-size:13px;line-height:1.7}
+  .dialog-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
+  .dialog-actions button{flex:1 1 auto}
+  .file-input{display:none}
 </style>
 </head>
 <body>
@@ -118,6 +136,12 @@
     <div class="chip">已答 <b id="cDone">0</b></div>
     <div class="chip">正确率 <b id="cRate">-</b></div>
     <div class="spacer"></div>
+    <div class="sync-tools">
+      <button class="ghost" id="btnShare" title="生成二维码分享当前答题进度">分享进度</button>
+      <button class="ghost" id="btnExport" title="导出答题记录 JSON 文件">导出 JSON</button>
+      <button class="ghost" id="btnImport" title="从 JSON 文件导入答题记录">导入 JSON</button>
+      <input class="file-input" id="fileImport" type="file" accept=".json,application/json">
+    </div>
     <button class="ghost" id="btnReset" title="清空本题库记录">重置</button>
   </header>
 
@@ -156,6 +180,23 @@
   </div>
 </div>
 
+<div class="dialog-backdrop" id="shareDialog" hidden>
+  <section class="dialog" role="dialog" aria-modal="true" aria-labelledby="shareTitle">
+    <div class="dialog-head">
+      <h2 id="shareTitle">分享答题进度</h2>
+      <button class="dialog-close" id="btnCloseShare" title="关闭" aria-label="关闭">×</button>
+    </div>
+    <div class="qrbox" id="qrBox"></div>
+    <div class="share-meta" id="shareMeta"></div>
+    <p class="share-hint" id="shareHint"></p>
+    <div class="dialog-actions">
+      <button class="ghost" id="btnCopyShare">复制分享链接</button>
+      <button class="ghost" id="btnDownloadQr">下载二维码</button>
+      <button class="primary" id="btnExportFromShare">导出 JSON 文件</button>
+    </div>
+  </section>
+</div>
+<script src="vendor/qrcode-generator.js"></script>
 <script src="data/index.js"></script>
 <script>
 const TYPE_NAME = {1:'单选题',2:'多选题',3:'判断题',4:'填空题',5:'简答题',6:'材料题'};
@@ -163,6 +204,7 @@ const MULTI = new Set([2]);
 const NOOPT = new Set([4,5,6]);
 const LSKEY = 'qz_v2';
 const DATA_DIR = 'data/';
+const SHARE_HASH = '#p=';
 
 let INDEX = [], Q = [], view = [], pos = 0, sel = new Set(), judged = false, cur = null;
 let stats = {};
@@ -216,12 +258,21 @@ function boot(){
   $('selGroup').onchange = () => rebuild(true);
   $('selMode').onchange = () => rebuild(true);
   $('btnReset').onclick = resetBank;
+  $('btnShare').onclick = shareProgress;
+  $('btnExport').onclick = () => exportProgress();
+  $('btnImport').onclick = () => $('fileImport').click();
+  $('fileImport').onchange = handleFileImport;
+  $('btnCloseShare').onclick = closeShareDialog;
+  $('shareDialog').onclick = e => { if (e.target === $('shareDialog')) closeShareDialog(); };
+  $('btnCopyShare').onclick = copyShareLink;
+  $('btnDownloadQr').onclick = downloadQr;
+  $('btnExportFromShare').onclick = () => exportProgress();
   $('btnPrev').onclick = () => go(-1);
   $('btnNext').onclick = () => go(1);
   $('btnShow').onclick = reveal;
   document.addEventListener('keydown', onKey);
 
-  switchBank(false);
+  switchBank(false).then(checkSharedProgress);
 }
 
 async function switchBank(clearView){
@@ -488,6 +539,238 @@ function onKey(e){
   } else if (e.key === ' '){
     if (!judged) reveal();
     e.preventDefault();
+  }
+}
+
+function cloneStats(source){
+  const out = {};
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return out;
+  Object.keys(source).forEach(bank => {
+    const item = source[bank];
+    if (!item || typeof item !== 'object') return;
+    const clean = {done:{}, wrong:{}};
+    if (item.done && typeof item.done === 'object' && !Array.isArray(item.done)){
+      Object.keys(item.done).forEach(id => { if (item.done[id]) clean.done[String(id)] = 1; });
+    }
+    if (item.wrong && typeof item.wrong === 'object' && !Array.isArray(item.wrong)){
+      Object.keys(item.wrong).forEach(id => { if (item.wrong[id]) clean.wrong[String(id)] = 1; });
+    }
+    out[String(bank)] = clean;
+  });
+  return out;
+}
+
+function progressState(){
+  return {
+    bank: $('selBank').value,
+    group: $('selGroup').value,
+    mode: $('selMode').value,
+    pos: Number.isFinite(pos) ? pos : 0
+  };
+}
+
+function progressPayload(includeTime){
+  const payload = {version:1, stats:cloneStats(stats), state:progressState()};
+  if (includeTime) payload.exportedAt = new Date().toISOString();
+  return payload;
+}
+
+function progressCounts(payload){
+  let done = 0, wrong = 0;
+  Object.values(payload.stats || {}).forEach(item => {
+    done += Object.keys(item.done || {}).length;
+    wrong += Object.keys(item.wrong || {}).length;
+  });
+  return {done, wrong, banks:Object.keys(payload.stats || {}).length};
+}
+
+function validatePayload(payload){
+  if (!payload || payload.version !== 1 || !payload.stats || typeof payload.stats !== 'object' || Array.isArray(payload.stats)){
+    throw new Error('不是有效的题库刷题进度文件');
+  }
+  return {
+    version:1,
+    stats:cloneStats(payload.stats),
+    state:payload.state && typeof payload.state === 'object' ? payload.state : null
+  };
+}
+
+function mergeStats(incoming){
+  Object.keys(incoming).forEach(bank => {
+    if (!stats[bank] || typeof stats[bank] !== 'object') stats[bank] = {done:{}, wrong:{}};
+    const target = bankStatsFor(bank);
+    const source = incoming[bank] || {done:{}, wrong:{}};
+    Object.keys(source.done || {}).forEach(id => {
+      target.done[id] = 1;
+      if (source.wrong && source.wrong[id]) target.wrong[id] = 1;
+      else delete target.wrong[id];
+    });
+    Object.keys(source.wrong || {}).forEach(id => {
+      target.done[id] = 1;
+      target.wrong[id] = 1;
+    });
+  });
+}
+
+function bankStatsFor(bank){
+  if (!stats[bank] || typeof stats[bank] !== 'object') stats[bank] = {done:{}, wrong:{}};
+  if (!stats[bank].done || typeof stats[bank].done !== 'object') stats[bank].done = {};
+  if (!stats[bank].wrong || typeof stats[bank].wrong !== 'object') stats[bank].wrong = {};
+  return stats[bank];
+}
+
+function encodeBase64Url(text){
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000){
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function decodeBase64Url(value){
+  const padded = value.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((value.length + 3) % 4);
+  const binary = atob(padded);
+  const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+function shareUrl(){
+  const encoded = encodeBase64Url(JSON.stringify(progressPayload(false)));
+  return location.href.split('#')[0] + SHARE_HASH + encoded;
+}
+
+function shareProgress(){
+  const url = shareUrl();
+  const dialog = $('shareDialog');
+  const box = $('qrBox');
+  dialog.dataset.url = url;
+  dialog.hidden = false;
+  box.innerHTML = '';
+  $('shareMeta').textContent = '已答 ' + Object.values(stats).reduce((n, item) => n + Object.keys(item.done || {}).length, 0) + ' 题 · 分享链接约 ' + url.length + ' 个字符';
+  $('shareHint').textContent = '手机扫码打开后，会提示是否导入这份进度。二维码容量不足时请使用下方 JSON 文件。';
+
+  try {
+    if (typeof qrcode !== 'function') throw new Error('二维码组件未加载');
+    const qr = qrcode(0, 'L');
+    qr.addData(url);
+    qr.make();
+    box.innerHTML = qr.createImgTag(5, 0, '题库刷题答题进度');
+    const image = box.querySelector('img');
+    if (image) image.alt = '题库刷题答题进度二维码';
+  } catch (e) {
+    box.innerHTML = '<div class="qr-error">当前答题记录超出二维码容量，无法生成完整二维码。<br>请点击“导出 JSON 文件”，再把文件传到手机导入。</div>';
+    $('shareHint').textContent = '二维码只能保存有限长度的进度，完整记录不会被截断。请改用 JSON 文件导入。';
+  }
+}
+
+function closeShareDialog(){
+  $('shareDialog').hidden = true;
+}
+
+async function copyShareLink(){
+  const url = $('shareDialog').dataset.url;
+  if (!url) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(url);
+    else {
+      const input = document.createElement('textarea');
+      input.value = url;
+      input.style.position = 'fixed';
+      input.style.opacity = '0';
+      document.body.appendChild(input);
+      input.select();
+      document.execCommand('copy');
+      input.remove();
+    }
+    $('shareHint').textContent = '分享链接已复制，可以粘贴到手机浏览器打开。';
+  } catch (e) {
+    $('shareHint').textContent = '复制失败，请长按或手动复制上方二维码对应的分享链接。';
+  }
+}
+
+function downloadQr(){
+  const image = $('qrBox').querySelector('img');
+  if (!image || !image.src) {
+    alert('当前没有可下载的二维码，请改用 JSON 文件导出。');
+    return;
+  }
+  const link = document.createElement('a');
+  link.href = image.src;
+  link.download = '题库刷题-答题进度二维码.gif';
+  link.click();
+}
+
+function exportProgress(){
+  const json = JSON.stringify(progressPayload(true), null, 2);
+  const blob = new Blob([json], {type:'application/json;charset=utf-8'});
+  const link = document.createElement('a');
+  const stamp = new Date().toISOString().slice(0, 10);
+  link.href = URL.createObjectURL(blob);
+  link.download = '题库刷题-进度-' + stamp + '.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function handleFileImport(e){
+  const file = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const payload = JSON.parse(reader.result);
+      await importPayload(payload, 'JSON 文件', true);
+    } catch (err) {
+      alert('导入失败：' + (err.message || '文件格式不正确'));
+    }
+  };
+  reader.onerror = () => alert('导入失败：无法读取文件');
+  reader.readAsText(file, 'utf-8');
+}
+
+async function importPayload(raw, source, ask){
+  const payload = validatePayload(raw);
+  const counts = progressCounts(payload);
+  if (ask && !confirm(source + '包含 ' + counts.done + ' 道已答题、' + counts.wrong + ' 道错题。导入后会合并记录，同一题以导入内容为准。继续吗？')) return false;
+  mergeStats(payload.stats);
+  save();
+  await restoreState(payload.state);
+  alert('进度导入完成：已合并 ' + counts.done + ' 道已答题记录。');
+  return true;
+}
+
+async function restoreState(state){
+  if (!state || !INDEX.length) {
+    renderStatsOnly();
+    return;
+  }
+  const bank = String(state.bank || '');
+  if (!INDEX.some(item => String(item.id) === bank)) {
+    renderStatsOnly();
+    return;
+  }
+  $('selBank').value = bank;
+  await switchBank(false);
+  const mode = ['seq', 'rand', 'wrong'].includes(state.mode) ? state.mode : 'seq';
+  const hasGroup = [...$('selGroup').options].some(option => option.value === state.group);
+  $('selGroup').value = hasGroup ? state.group : '__all__';
+  $('selMode').value = mode;
+  rebuild(false);
+  pos = Math.min(Math.max(Number(state.pos) || 0, 0), Math.max(0, view.length - 1));
+  render();
+}
+
+async function checkSharedProgress(){
+  if (!location.hash.startsWith(SHARE_HASH)) return;
+  const encoded = location.hash.slice(SHARE_HASH.length);
+  try {
+    if (encoded.length > 50000) throw new Error('分享链接过长');
+    const payload = validatePayload(JSON.parse(decodeBase64Url(encoded)));
+    try { history.replaceState(null, document.title, location.href.split('#')[0]); } catch (e) {}
+    await importPayload(payload, '分享链接', true);
+  } catch (e) {
+    alert('分享进度读取失败：' + (e.message || '链接无效'));
   }
 }
 
